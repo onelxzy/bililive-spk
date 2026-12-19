@@ -64,6 +64,107 @@ def syno_version(tag):
     return (tag or "").strip().lstrip("v").replace("-rc.", "-")
 
 
+def base_version(tag):
+    """去掉预发布后缀得到基础版本号：v0.9.0-rc.4 -> 0.9.0，v0.8.4 -> 0.8.4。"""
+    v = (tag or "").strip().lstrip("v")
+    return v.split("-", 1)[0]
+
+
+def latest_upstream_release(repo):
+    """获取上游最新 Release（包含 pre-release，排除 draft）。
+
+    不按「正式版优先」过滤：上游可能只发 pre-release（如 0.9.0-rc.4），
+    此时仍应打包最新发布版。
+    """
+    rels = get_json("{0}/repos/{1}/releases?per_page=30".format(API, repo))
+    rels = [r for r in rels if not r.get("draft")]
+    rels.sort(key=lambda r: r.get("published_at") or "", reverse=True)
+    return rels[0] if rels else None
+
+
+def find_release_version(cfg, upstream_tag):
+    """找到该上游 tag 已发布过的打包版本号（用于 force_rebuild 覆盖同名资产）。"""
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not repo:
+        return None
+    marker = "上游版本：" + upstream_tag + "\n"
+    page = 1
+    while True:
+        try:
+            rels = get_json("{0}/repos/{1}/releases?per_page=100&page={2}".format(API, repo, page))
+        except Exception:
+            return None
+        if not rels:
+            return None
+        for rel in rels:
+            if marker in (rel.get("body") or ""):
+                ver = release_version_from_tag(cfg, rel.get("tag_name", ""))
+                if ver:
+                    return ver
+        page += 1
+
+
+def build_count(cfg, base):
+    """统计同基础版本已打包的发布次数（用于生成 <base>-N 递增版本号）。"""
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not repo:
+        return 0
+    prefix = "{0}-v{1}".format(cfg["package_id"], base)
+    count = 0
+    page = 1
+    while True:
+        try:
+            rels = get_json("{0}/repos/{1}/releases?per_page=100&page={2}".format(API, repo, page))
+        except Exception:
+            break
+        if not rels:
+            break
+        for rel in rels:
+            t = rel.get("tag_name", "")
+            if t == prefix:
+                count = max(count, 1)
+            elif t.startswith(prefix + "-"):
+                suffix = t[len(prefix) + 1:]
+                if suffix.isdigit():
+                    count = max(count, int(suffix))
+        page += 1
+    return count
+
+
+def release_version_from_tag(cfg, tag):
+    prefix = "{0}-v".format(cfg["package_id"])
+    if tag.startswith(prefix):
+        return tag[len(prefix):]
+    return None
+
+
+def upstream_already_built(cfg, upstream_tag):
+    """检查该上游 tag 是否已经打包发布过（看 Release 说明里的「上游版本：」标记）。"""
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not repo:
+        return False
+    marker = "上游版本：" + upstream_tag + "\n"
+    page = 1
+    while True:
+        try:
+            rels = get_json("{0}/repos/{1}/releases?per_page=100&page={2}".format(API, repo, page))
+        except Exception:
+            return False
+        if not rels:
+            return False
+        for rel in rels:
+            body = rel.get("body") or ""
+            if marker not in body:
+                continue
+            ver = release_version_from_tag(cfg, rel.get("tag_name", ""))
+            if not ver:
+                continue
+            names = {a.get("name") for a in rel.get("assets", [])}
+            if all(spk_name(cfg, ver, a["family"]) in names for a in cfg["architectures"]):
+                return True
+        page += 1
+
+
 def match_asset(assets, pattern):
     rx = re.compile(pattern)
     for asset in assets:
@@ -212,19 +313,41 @@ def build_one(cfg, arch_cfg, version, display_version, tag, rel_assets, workdir)
 
 def main():
     cfg = json.loads((ROOT / "app.json").read_text(encoding="utf-8"))
-    rel = get_json("{0}/repos/{1}/releases/latest".format(API, cfg["upstream_repo"]))
+    rel = latest_upstream_release(cfg["upstream_repo"])
+    if not rel:
+        print("上游没有可用的 Release。")
+        return 1
     tag = rel.get("tag_name", "")
 
     if cfg["type"] == "dsh_patch":
         from dsh_patcher import dsh_syno_version
 
-        version, display_version = dsh_syno_version(tag)
+        base, display_version = dsh_syno_version(tag)
+        version = base
     else:
-        version, display_version = syno_version(tag), syno_version(tag)
+        base = base_version(tag)
+        display_version = syno_version(tag)
+        version = base
+
+    # 同基础版本递增命名：<base>-1、<base>-2 ...（从 1 开始按已打包次数递增）
+    # 目的：0.9.0-rc.4 与之后的 0.9.0 正式版、或同一版本的多次重建都能被 DSM 识别为更高版本。
+    # 仅对非 dsh_patch 生效（dsh 已有自己的 4 位 build 段规则）。
+    if cfg["type"] != "dsh_patch":
+        already = upstream_already_built(cfg, tag)
+        if already and not os.environ.get("FORCE_REBUILD"):
+            print("上游版本 {0} 已打包发布，跳过构建。".format(tag))
+            return 0
+        if already and os.environ.get("FORCE_REBUILD"):
+            # 强制重建：沿用同一打包版本号，只覆盖同名资产
+            existing = find_release_version(cfg, tag)
+            version = existing or (base + "-1")
+        else:
+            count = build_count(cfg, base)
+            version = "{0}-{1}".format(base, count + 1)
 
     print("上游 {0} 最新: {1}  =>  群晖版本 {2}".format(cfg["upstream_repo"], tag, version))
 
-    if not os.environ.get("FORCE_REBUILD") and already_published(cfg, version):
+    if cfg["type"] != "dsh_patch" and not os.environ.get("FORCE_REBUILD") and already_published(cfg, version):
         print("版本 {0} 已发布，跳过构建。".format(version))
         return 0
 
@@ -268,6 +391,13 @@ def main():
     for item in assets:
         lines.append("| `{0}` | {1} | `{2}` |".format(
             item["file"], "ARM" if item["family"] == "arm" else "x86_64", item["md5"]))
+    if cfg.get("upstream_repo", "").startswith("bililive-go/"):
+        lines += [
+            "",
+            "> 版本说明：打包版本号由「上游基础版本 + 同版本打包序号」组成（如 `0.9.0-1`）。",
+            "> 同一基础版本每打包一次序号递增；上游发布 `0.9.0` 正式版时会在已有序号上继续递增，",
+            "> 对应上游具体版本见上方「上游版本」字段。",
+        ]
     (DIST / "notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     print("构建完成，产物:")
